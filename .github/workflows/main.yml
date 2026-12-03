@@ -1,0 +1,270 @@
+name: Build APK
+on: [push, workflow_dispatch]
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+      - name: Create app files
+        run: |
+          mkdir -p app/src/main/java/com/example/counter
+
+          cat > settings.gradle <<'EOF'
+          pluginManagement {
+              repositories { google(); mavenCentral(); gradlePluginPortal() }
+          }
+          dependencyResolutionManagement {
+              repositories { google(); mavenCentral() }
+          }
+          rootProject.name = "FloatingCounter"
+          include ':app'
+          EOF
+
+          cat > app/build.gradle <<'EOF'
+          plugins { id 'com.android.application' version '8.5.2' }
+          android {
+              namespace 'com.example.counter'
+              compileSdk 34
+              defaultConfig {
+                  applicationId 'com.example.counter'
+                  minSdk 23
+                  targetSdk 34
+                  versionCode 2
+                  versionName '1.1'
+              }
+          }
+          EOF
+
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+              <application android:label="Floating Counter"
+                  android:theme="@android:style/Theme.Material.Light">
+                  <activity android:name=".MainActivity" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+                  <service android:name=".CounterService" android:exported="false"
+                      android:foregroundServiceType="specialUse">
+                      <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                          android:value="Floating counter overlay" />
+                  </service>
+              </application>
+          </manifest>
+          EOF
+
+          cat > app/src/main/java/com/example/counter/MainActivity.java <<'EOF'
+          package com.example.counter;
+
+          import android.app.Activity;
+          import android.content.Intent;
+          import android.net.Uri;
+          import android.os.Bundle;
+          import android.provider.Settings;
+          import android.view.Gravity;
+          import android.widget.Button;
+          import android.widget.LinearLayout;
+
+          public class MainActivity extends Activity {
+              @Override
+              protected void onCreate(Bundle state) {
+                  super.onCreate(state);
+                  LinearLayout layout = new LinearLayout(this);
+                  layout.setOrientation(LinearLayout.VERTICAL);
+                  layout.setGravity(Gravity.CENTER);
+
+                  Button start = new Button(this);
+                  start.setText("Show floating counter");
+                  start.setOnClickListener(v -> {
+                      if (Settings.canDrawOverlays(this)) {
+                          Intent counter = new Intent(this, CounterService.class);
+                          if (android.os.Build.VERSION.SDK_INT >= 26) startForegroundService(counter);
+                          else startService(counter);
+                      } else {
+                          startActivity(new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                                  Uri.parse("package:" + getPackageName())));
+                      }
+                  });
+
+                  Button stop = new Button(this);
+                  stop.setText("Close counter");
+                  stop.setOnClickListener(v -> stopService(new Intent(this, CounterService.class)));
+
+                  layout.addView(start);
+                  layout.addView(stop);
+                  setContentView(layout);
+              }
+          }
+          EOF
+
+          cat > app/src/main/java/com/example/counter/CounterService.java <<'EOF'
+          package com.example.counter;
+
+          import android.app.Notification;
+          import android.app.NotificationChannel;
+          import android.app.NotificationManager;
+          import android.app.Service;
+          import android.content.Intent;
+          import android.content.SharedPreferences;
+          import android.os.Build;
+          import android.graphics.Color;
+          import android.graphics.PixelFormat;
+          import android.os.IBinder;
+          import android.view.Gravity;
+          import android.view.MotionEvent;
+          import android.view.WindowManager;
+          import android.widget.Button;
+          import android.widget.LinearLayout;
+          import android.widget.TextView;
+
+          public class CounterService extends Service {
+              private WindowManager windows;
+              private LinearLayout box;
+              private TextView total;
+              private SharedPreferences saved;
+              private int count;
+              private float scale;
+              private Button minus, plus, smaller, bigger;
+
+              @Override
+              public IBinder onBind(Intent intent) { return null; }
+
+              @Override
+              public void onCreate() {
+                  super.onCreate();
+                  if (Build.VERSION.SDK_INT >= 26) {
+                      NotificationChannel channel = new NotificationChannel(
+                              "counter", "Counter", NotificationManager.IMPORTANCE_LOW);
+                      getSystemService(NotificationManager.class).createNotificationChannel(channel);
+                      startForeground(1, new Notification.Builder(this, "counter")
+                              .setContentTitle("Floating Counter is on")
+                              .setSmallIcon(android.R.drawable.ic_input_add)
+                              .build());
+                  }
+
+                  saved = getSharedPreferences("counter", MODE_PRIVATE);
+                  count = saved.getInt("count", 0);
+                  scale = saved.getFloat("scale", 1f);
+
+                  box = new LinearLayout(this);
+                  box.setOrientation(LinearLayout.VERTICAL);
+                  box.setBackgroundColor(Color.rgb(28, 37, 56));
+
+                  total = new TextView(this);
+                  total.setTextColor(Color.WHITE);
+                  total.setGravity(Gravity.CENTER);
+
+                  LinearLayout row = new LinearLayout(this);
+                  minus = button("-");
+                  minus.setOnClickListener(v -> { count--; show(); });
+                  plus = button("+");
+                  plus.setOnClickListener(v -> { count++; show(); });
+                  row.addView(minus);
+                  row.addView(plus);
+
+                  LinearLayout sizes = new LinearLayout(this);
+                  smaller = button("Smaller");
+                  smaller.setOnClickListener(v -> resize(-0.2f));
+                  bigger = button("Bigger");
+                  bigger.setOnClickListener(v -> resize(0.2f));
+                  sizes.addView(smaller);
+                  sizes.addView(bigger);
+
+                  box.addView(total);
+                  box.addView(row);
+                  box.addView(sizes);
+                  applySize();
+                  show();
+
+                  final WindowManager.LayoutParams p = new WindowManager.LayoutParams(
+                          WindowManager.LayoutParams.WRAP_CONTENT,
+                          WindowManager.LayoutParams.WRAP_CONTENT,
+                          Build.VERSION.SDK_INT >= 26
+                                  ? WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+                                  : WindowManager.LayoutParams.TYPE_PHONE,
+                          WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
+                          PixelFormat.TRANSLUCENT);
+                  p.gravity = Gravity.TOP | Gravity.START;
+                  p.x = 100;
+                  p.y = 300;
+
+                  // Drag the "Total" text to move the box
+                  total.setOnTouchListener((v, e) -> {
+                      if (e.getAction() == MotionEvent.ACTION_MOVE) {
+                          p.x = (int) e.getRawX() - box.getWidth() / 2;
+                          p.y = (int) e.getRawY() - box.getHeight() / 3;
+                          windows.updateViewLayout(box, p);
+                      }
+                      return true;
+                  });
+
+                  windows = (WindowManager) getSystemService(WINDOW_SERVICE);
+                  windows.addView(box, p);
+              }
+
+              private Button button(String label) {
+                  Button b = new Button(this);
+                  b.setText(label);
+                  b.setAllCaps(false);
+                  b.setPadding(0, 0, 0, 0);
+                  b.setMinWidth(0);
+                  b.setMinimumWidth(0);
+                  b.setMinHeight(0);
+                  b.setMinimumHeight(0);
+                  return b;
+              }
+
+              private void resize(float change) {
+                  scale = Math.max(0.6f, Math.min(2f, scale + change));
+                  saved.edit().putFloat("scale", scale).apply();
+                  applySize();
+                  windows.updateViewLayout(box, box.getLayoutParams());
+              }
+
+              private int px(int dp) {
+                  return Math.round(dp * scale * getResources().getDisplayMetrics().density);
+              }
+
+              private void applySize() {
+                  box.setPadding(px(8), px(8), px(8), px(8));
+                  total.setPadding(0, px(4), 0, px(8));
+                  total.setTextSize(20 * scale);
+                  for (Button b : new Button[] {minus, plus}) {
+                      b.setTextSize(24 * scale);
+                      b.setLayoutParams(new LinearLayout.LayoutParams(px(72), px(56)));
+                  }
+                  for (Button b : new Button[] {smaller, bigger}) {
+                      b.setTextSize(12 * scale);
+                      b.setLayoutParams(new LinearLayout.LayoutParams(px(72), px(36)));
+                  }
+              }
+
+              private void show() {
+                  total.setText("Total: " + count);
+                  saved.edit().putInt("count", count).apply();
+              }
+
+              @Override
+              public void onDestroy() {
+                  if (box != null) windows.removeView(box);
+                  super.onDestroy();
+              }
+          }
+          EOF
+      - name: Build
+        run: gradle :app:assembleDebug --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: FloatingCounter-APK
+          path: app/build/outputs/apk/debug/app-debug.apk
